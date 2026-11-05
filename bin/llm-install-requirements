@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Install packages from a requirements.txt into the same env as `llm`.
+# (`llm install` has no -r flag, so this reads the file line by line.)
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REQ_FILE="${1:-${ROOT}/requirements.txt}"
+
+if [[ ! -f "${REQ_FILE}" ]]; then
+  echo "error: requirements file not found: ${REQ_FILE}" >&2
+  exit 1
+fi
+
+resolve_llm() {
+  if [[ -n "${LLM_BIN:-}" ]]; then
+    if [[ -x "${LLM_BIN}" ]]; then
+      printf '%s\n' "${LLM_BIN}"
+      return 0
+    fi
+    echo "error: LLM_BIN is set but not executable: ${LLM_BIN}" >&2
+    return 1
+  fi
+  if command -v llm >/dev/null 2>&1; then
+    command -v llm
+    return 0
+  fi
+  return 1
+}
+
+if ! LLM="$(resolve_llm)"; then
+  echo "error: llm not found on PATH (set LLM_BIN to the llm executable)" >&2
+  exit 1
+fi
+
+echo "Using llm: ${LLM}"
+echo "Requirements: ${REQ_FILE}"
+
+installed=0
+skipped=0
+while IFS= read -r line || [[ -n "${line}" ]]; do
+  # Trim leading/trailing whitespace.
+  line="${line#"${line%%[![:space:]]*}"}"
+  line="${line%"${line##*[![:space:]]}"}"
+
+  # Skip blanks and full-line comments.
+  [[ -z "${line}" ]] && continue
+  [[ "${line}" == \#* ]] && continue
+
+  # Drop inline comments: "package>=1  # note"
+  package="${line%%#*}"
+  package="${package%"${package##*[![:space:]]}"}"
+  [[ -z "${package}" ]] && continue
+
+  # Ignore editable/-r/-c style lines this helper does not support.
+  case "${package}" in
+    -* | ./* | ../* | git+* | http://* | https://* | */*)
+      echo "skip (unsupported line): ${package}" >&2
+      skipped=$((skipped + 1))
+      continue
+      ;;
+  esac
+
+  echo "llm install ${package}"
+  "${LLM}" install "${package}"
+  installed=$((installed + 1))
+done < "${REQ_FILE}"
+
+echo "Done. Installed ${installed} package(s), skipped ${skipped}."

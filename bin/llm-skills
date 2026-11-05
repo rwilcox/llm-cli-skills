@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Run the project runner with custom tools + skills already wired in.
+#
+# Unlike bare `llm prompt --functions PATH` / `-T name`, this runner loads
+# tools from lib/tools.py in Python — no -t/--functions flag is required.
+# Skills still resolve from the caller's $CWD/.skills.
+#
+# Python selection (first match wins):
+#   1. $PYTHON          — explicit interpreter override
+#   2. shebang of $LLM_BIN or `llm` on PATH
+#   3. probe common python* names that can `import llm`
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export PYTHONPATH="${ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+
+python_from_llm_bin() {
+  local llm_bin="$1"
+  [[ -x "${llm_bin}" ]] || return 1
+  local shebang
+  shebang="$(head -n 1 "${llm_bin}" 2>/dev/null || true)"
+  if [[ "${shebang}" == "#!"* ]]; then
+    # e.g. "#!/opt/local/.../python3.10" or "#!/usr/bin/env python3"
+    local rest="${shebang##!}"
+    rest="${rest#"${rest%%[![:space:]]*}"}"  # trim leading whitespace
+    # shellcheck disable=SC2086
+    set -- ${rest}
+    if [[ "$1" == */env ]]; then
+      command -v "$2"
+    else
+      printf '%s\n' "$1"
+    fi
+    return 0
+  fi
+  return 1
+}
+
+resolve_python() {
+  if [[ -n "${PYTHON:-}" ]]; then
+    printf '%s\n' "${PYTHON}"
+    return 0
+  fi
+
+  local llm_bin="${LLM_BIN:-}"
+  if [[ -z "${llm_bin}" ]] && command -v llm >/dev/null 2>&1; then
+    llm_bin="$(command -v llm)"
+  fi
+  if [[ -n "${llm_bin}" ]]; then
+    local from_llm
+    if from_llm="$(python_from_llm_bin "${llm_bin}")" \
+      && [[ -n "${from_llm}" ]] \
+      && "${from_llm}" -c "import llm" >/dev/null 2>&1; then
+      printf '%s\n' "${from_llm}"
+      return 0
+    fi
+  fi
+
+  local candidate
+  for candidate in python3.10 python3 python3.12 python3.11 python3.13 python; do
+    if command -v "${candidate}" >/dev/null 2>&1 \
+      && "${candidate}" -c "import llm" >/dev/null 2>&1; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if ! PYTHON_BIN="$(resolve_python)"; then
+  echo "error: no Python interpreter found with the 'llm' package installed" >&2
+  echo "hint: set PYTHON to the interpreter that backs your llm CLI, e.g.:" >&2
+  echo "      export PYTHON=/opt/local/bin/python3.10" >&2
+  echo "      # or: export LLM_BIN=/opt/local/Library/Frameworks/Python.framework/Versions/3.10/bin/llm" >&2
+  exit 1
+fi
+
+exec "${PYTHON_BIN}" "${ROOT}/runner.py" "$@"

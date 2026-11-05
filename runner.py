@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""LLM CLI runner that exposes custom tools via llm's Python tool chain.
+
+The plain `model.prompt(..., tools=...)` call only returns tool-call requests;
+you must execute them and loop yourself. `model.chain(...)` (and
+`conversation.chain(...)`) is the infrastructure that runs that loop: detect
+tool calls, execute tools, feed results back, repeat until the model stops.
+
+Skills are not a native llm concept — only tools are. This runner exposes
+skill discovery/loading as tools that read Cursor/Claude-style SKILL.md
+files from ``$CWD/.skills``, and auto-attaches matching skill instructions
+into the system prompt so weaker models still follow them.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import Any
+
+import llm
+
+from lib.skills import catalog_for_prompt, discover_skills, execute_skill_payload, match_skills
+from lib.tools import TOOLS
+
+SKILLS_SYSTEM = """\
+You have Cursor/Claude-style skills available.
+
+Available skills (id: description):
+{catalog}
+
+Available callable tools include: {tool_names}.
+Skill ids are NOT tool names.
+
+Skill workflow:
+1. If a skill below is already attached under ACTIVE SKILL INSTRUCTIONS, follow
+   it immediately — call the real tools it names (e.g. read_file) before answering.
+2. Otherwise call list_skills / execute_skill when a skill applies.
+3. Never invent file contents. If a skill says to read a file, call read_file.
+4. Use read_skill only to inspect a skill without executing it.
+5. Use spawn_subagent only to delegate a focused subtask to a nested
+   llm-skills process; prefer local tools when that is enough.
+6. Never print JSON tool calls like {{"name": "...", "parameters": {{}}}}.
+   Use the provider's native tool/function calling interface only.
+"""
+
+# How many times to nudge the model if it emits plaintext fake tool JSON.
+MAX_FAKE_TOOL_RECOVERIES = 2
+
+
+def after_call(tool: llm.Tool, tool_call: llm.ToolCall, tool_result: llm.ToolResult) -> None:
+    """Print tool activity to stderr so the model stream on stdout stays clean."""
+    name = tool.name if tool is not None else tool_call.name
+    print(f"\n[tool] {name}({tool_call.arguments}) -> {tool_result.output!r}\n", file=sys.stderr)
+
+
+def tool_names() -> list[str]:
+    return [t.__name__ for t in TOOLS]
+
+
+def skill_ids() -> set[str]:
+    ids: set[str] = set()
+    for skill in discover_skills():
+        ids.add(skill["id"])
+        name = skill.get("name")
+        if name:
+            ids.add(str(name))
+    return ids
+
+
+def compose_system(user_system: str | None, prompt: str) -> str:
+    parts = [
+        SKILLS_SYSTEM.format(
+            catalog=catalog_for_prompt(),
+            tool_names=", ".join(tool_names()),
+        )
+    ]
+
+    matched = match_skills(prompt)
+    if matched:
+        parts.append(
+            "ACTIVE SKILL INSTRUCTIONS (auto-attached because they match "
+            "the user request — follow these now; skills are not tools):"
+        )
+        for skill in matched:
+            parts.append(execute_skill_payload(skill["id"]))
+
+    if user_system:
+        parts.append(user_system)
+    return "\n\n".join(parts)
+
+
+def parse_plaintext_tool_call(text: str) -> dict[str, Any] | None:
+    """Detect when the model prints a tool call as JSON instead of calling tools."""
+    stripped = (text or "").strip()
+    if not stripped.startswith("{") or not stripped.endswith("}"):
+        return None
+    try:
+        data = json.loads(stripped)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict) or "name" not in data:
+        return None
+    if "parameters" not in data and "arguments" not in data:
+        return None
+    return data
+
+
+def recovery_prompt(fake: dict[str, Any]) -> str:
+    name = str(fake.get("name") or "")
+    params = fake.get("parameters", fake.get("arguments", {}))
+    known_tools = set(tool_names())
+    if name in skill_ids():
+        return (
+            f"`{name}` is a skill id, not a callable tool. "
+            "Do not print JSON. Follow the active skill instructions by calling "
+            "real tools from your tool list (for example read_file), then answer "
+            "the user."
+        )
+    if name in known_tools:
+        return (
+            f"You printed a JSON tool call for `{name}` instead of using native "
+            f"tool calling. Call the `{name}` tool properly"
+            + (f" with arguments {params!r}" if params else "")
+            + ", then continue. Do not print JSON."
+        )
+    return (
+        f"You printed invalid tool JSON for `{name}`. That is not how tools work "
+        "here. Use native tool calling with a real tool name "
+        f"({', '.join(tool_names())}), then answer. Do not print JSON."
+    )
+
+
+def stream_chain(chain: Any) -> str:
+    chunks: list[str] = []
+    for chunk in chain:
+        chunks.append(chunk)
+        print(chunk, end="", flush=True)
+    print()
+    return "".join(chunks)
+
+
+def run(prompt: str, model_id: str | None, system: str | None, show_tools: bool) -> int:
+    # get_default_model() returns a model id string; get_model() returns the Model.
+    model = llm.get_model(model_id)
+    matched = match_skills(prompt)
+    if show_tools and matched:
+        ids = ", ".join(s["id"] for s in matched)
+        print(f"[skills] auto-attached: {ids}\n", file=sys.stderr)
+
+    conversation = model.conversation(
+        tools=TOOLS,
+        after_call=after_call if show_tools else None,
+    )
+    text = stream_chain(
+        conversation.chain(
+            prompt,
+            system=compose_system(system, prompt),
+            chain_limit=0,  # unlimited tool rounds
+        )
+    )
+
+    # Weak local models sometimes emit {"name":"skill-or-tool","parameters":{}}
+    # as plain text. Nudge them to use native tool calling and continue.
+    for attempt in range(MAX_FAKE_TOOL_RECOVERIES):
+        fake = parse_plaintext_tool_call(text)
+        if fake is None:
+            break
+        if show_tools:
+            print(
+                f"\n[recover] plaintext tool JSON detected "
+                f"(attempt {attempt + 1}): {fake!r}\n",
+                file=sys.stderr,
+            )
+        text = stream_chain(
+            conversation.chain(
+                recovery_prompt(fake),
+                chain_limit=0,
+            )
+        )
+
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run an llm prompt with custom tools attached via chain().",
+    )
+    parser.add_argument("prompt", nargs="?", help="Prompt to send to the model")
+    parser.add_argument(
+        "-m",
+        "--model",
+        help="Model id (defaults to llm's configured default model)",
+    )
+    parser.add_argument("-s", "--system", help="Optional system prompt")
+    parser.add_argument(
+        "--td",
+        "--tools-debug",
+        dest="show_tools",
+        action="store_true",
+        help="Print tool calls and results to stderr",
+    )
+    parser.add_argument(
+        "--list-tools",
+        action="store_true",
+        help="List registered custom tools and exit",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.list_tools:
+        for tool in TOOLS:
+            name = tool.__name__
+            doc = (tool.__doc__ or "").strip().splitlines()[0] if tool.__doc__ else ""
+            print(f"{name}: {doc}")
+        return 0
+
+    if not args.prompt:
+        parser.error("prompt is required unless --list-tools is set")
+
+    return run(
+        prompt=args.prompt,
+        model_id=args.model,
+        system=args.system,
+        show_tools=args.show_tools,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
