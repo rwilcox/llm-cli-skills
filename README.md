@@ -83,7 +83,7 @@ Tools in `LLM` are defined in Python. `llm-skills` has an easy way to add tools 
 When `llm-skills` runs it looks for tools defined in `$CWD/.llm-skills/extensions`. See `extensions_example/example_echo/skills.py` for the API.
 
 Load order for extensions is:
-  * `$LLM_SKILLS_EXTENSIONS` (like `$PATH`, multiple folders are seperated with the ':' delimiter
+  * `$LLM_SKILLS_EXTENSIONS` (like `$PATH`, multiple folders are seperated with the ':' delimiter)
   * `$CWD/.llm-skills/extensions/`
   * `llm-skills`'s `extensions/`
   * Tools builtin to `llm-skills`
