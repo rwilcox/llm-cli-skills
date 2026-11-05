@@ -21,8 +21,9 @@ from typing import Any
 
 import llm
 
-from lib.skills import catalog_for_prompt, discover_skills, execute_skill_payload, match_skills
-from lib.tools import TOOLS
+from lib.extensions import all_tools, load_extensions
+from lib.skills import catalog_for_prompt, discover_skills, match_skills
+from lib.tools.skill_tools import execute_skill_payload
 
 SKILLS_SYSTEM = """\
 You have Cursor/Claude-style skills available.
@@ -56,7 +57,7 @@ def after_call(tool: llm.Tool, tool_call: llm.ToolCall, tool_result: llm.ToolRes
 
 
 def tool_names() -> list[str]:
-    return [t.__name__ for t in TOOLS]
+    return [t.__name__ for t in all_tools()]
 
 
 def skill_ids() -> set[str]:
@@ -150,7 +151,7 @@ def run(prompt: str, model_id: str | None, system: str | None, show_tools: bool)
         print(f"[skills] auto-attached: {ids}\n", file=sys.stderr)
 
     conversation = model.conversation(
-        tools=TOOLS,
+        tools=all_tools(),
         after_call=after_call if show_tools else None,
     )
     text = stream_chain(
@@ -213,8 +214,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    load_extensions()
+
     if args.list_tools:
-        for tool in TOOLS:
+        for tool in all_tools():
             name = tool.__name__
             doc = (tool.__doc__ or "").strip().splitlines()[0] if tool.__doc__ else ""
             print(f"{name}: {doc}")

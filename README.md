@@ -76,6 +76,20 @@ The project's Python dependencies are:
 
 `bin/llm-skills -m 'gpt-4' 'write me something about the moon using my web search skill'`
 
+# Extending `llm-skills`
+
+Tools in `LLM` are defined in Python. `llm-skills` has an easy way to add tools easily.
+
+When `llm-skills` runs it looks for tools defined in `$CWD/.llm-skills/extensions`. See `extensions_example/example_echo/skills.py` for the API.
+
+Load order for extensions is:
+  * `$LLM_SKILLS_EXTENSIONS` (like `$PATH`, multiple folders are seperated with the ':' delimiter
+  * `$CWD/.llm-skills/extensions/`
+  * `llm-skills`'s `extensions/`
+  * Tools builtin to `llm-skills`
+
+Custom extensions can add tools to `llm-skills` and also add folders where skills are loaded.
+
 # LLM Usage Declaration
 
 I've been studying and using LLMs since summer of 2024, both from a foundational limits level, from a day to day user of LLM ecosystem patterns, and how to use LLMs as tools in larger workflows. (In particular see my [earlier work](https://github.com/rwilcox/markdown-annotations) on integrating the `llm` cli into a larger web application.)
