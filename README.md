@@ -24,6 +24,7 @@ This package exposes the following tools, which you can run in your skills:
   * `read_skill`
   * `execute_skill`
   * `spawn_subagent`
+  * `run_gh`
 
 ### Skills
 
@@ -75,6 +76,17 @@ The project's Python dependencies are:
 `-m` <-- set the model. (Hint: use `llm models` to see it
 
 `bin/llm-skills -m 'gpt-4' 'write me something about the moon using my web search skill'`
+
+## Chat
+
+`--chat` starts a session-only interactive loop with the same tools and skills as one-shot prompts. History lives in memory until you quit (no resume).
+
+```bash
+bin/llm-skills --chat
+bin/llm-skills --chat -m 'gpt-4' 'read the requirements of this project'
+```
+
+Type at the `>>> ` prompt. Exit with `exit`, `quit`, `/exit`, or Ctrl-D. Optional `-s` / `--td` work the same as one-shot.
 
 # Extending `llm-skills`
 

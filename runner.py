@@ -50,10 +50,46 @@ Skill workflow:
 MAX_FAKE_TOOL_RECOVERIES = 2
 
 
-def after_call(tool: llm.Tool, tool_call: llm.ToolCall, tool_result: llm.ToolResult) -> None:
-    """Print tool activity to stderr so the model stream on stdout stays clean."""
-    name = tool.name if tool is not None else tool_call.name
-    print(f"\n[tool] {name}({tool_call.arguments}) -> {tool_result.output!r}\n", file=sys.stderr)
+# True while a TTY "WORKING..." spinner line is open on stderr.
+_working_active = False
+
+
+def show_working() -> None:
+    """Immediate feedback while a local model thinks before first output."""
+    global _working_active
+    if sys.stderr.isatty():
+        print("WORKING...", end="", flush=True, file=sys.stderr)
+        _working_active = True
+    else:
+        print("WORKING...", flush=True, file=sys.stderr)
+        _working_active = False
+
+
+def clear_working() -> None:
+    """Clear the in-place WORKING... line if one is showing."""
+    global _working_active
+    if _working_active:
+        print("\r\033[2K", end="", flush=True, file=sys.stderr)
+        _working_active = False
+
+
+def make_after_call(show_tools: bool):
+    """Clear WORKING around tool output; re-show it while the model thinks again."""
+
+    def after_call(
+        tool: llm.Tool, tool_call: llm.ToolCall, tool_result: llm.ToolResult
+    ) -> None:
+        clear_working()
+        if show_tools:
+            name = tool.name if tool is not None else tool_call.name
+            print(
+                f"\n[tool] {name}({tool_call.arguments}) -> {tool_result.output!r}\n",
+                file=sys.stderr,
+            )
+        # Tool finished; model may think again before the next streamed token.
+        show_working()
+
+    return after_call
 
 
 def tool_names() -> list[str]:
@@ -133,27 +169,35 @@ def recovery_prompt(fake: dict[str, Any]) -> str:
     )
 
 
+EXIT_COMMANDS = frozenset({"exit", "quit", "/exit", "/quit"})
+
+
 def stream_chain(chain: Any) -> str:
+    show_working()
     chunks: list[str] = []
-    for chunk in chain:
-        chunks.append(chunk)
-        print(chunk, end="", flush=True)
+    try:
+        for chunk in chain:
+            clear_working()
+            chunks.append(chunk)
+            print(chunk, end="", flush=True)
+    finally:
+        clear_working()
     print()
     return "".join(chunks)
 
 
-def run(prompt: str, model_id: str | None, system: str | None, show_tools: bool) -> int:
-    # get_default_model() returns a model id string; get_model() returns the Model.
-    model = llm.get_model(model_id)
+def run_turn(
+    conversation: Any,
+    prompt: str,
+    system: str | None,
+    show_tools: bool,
+) -> str:
+    """Run one user turn on an existing conversation, including fake-tool recovery."""
     matched = match_skills(prompt)
     if show_tools and matched:
         ids = ", ".join(s["id"] for s in matched)
         print(f"[skills] auto-attached: {ids}\n", file=sys.stderr)
 
-    conversation = model.conversation(
-        tools=all_tools(),
-        after_call=after_call if show_tools else None,
-    )
     text = stream_chain(
         conversation.chain(
             prompt,
@@ -181,6 +225,63 @@ def run(prompt: str, model_id: str | None, system: str | None, show_tools: bool)
             )
         )
 
+    return text
+
+
+def make_conversation(model_id: str | None, show_tools: bool) -> Any:
+    # get_default_model() returns a model id string; get_model() returns the Model.
+    model = llm.get_model(model_id)
+    return model.conversation(
+        tools=all_tools(),
+        after_call=make_after_call(show_tools),
+    )
+
+
+def run(prompt: str, model_id: str | None, system: str | None, show_tools: bool) -> int:
+    conversation = make_conversation(model_id, show_tools)
+    run_turn(conversation, prompt, system, show_tools)
+    return 0
+
+
+def chat(
+    initial_prompt: str | None,
+    model_id: str | None,
+    system: str | None,
+    show_tools: bool,
+) -> int:
+    """Session-only interactive chat. History is dropped on exit."""
+    model = llm.get_model(model_id)
+    conversation = model.conversation(
+        tools=all_tools(),
+        after_call=make_after_call(show_tools),
+    )
+    model_label = getattr(model, "model_id", None) or str(model)
+    print(
+        f"llm-skills chat ({model_label}). Type exit / quit / Ctrl-D to leave.",
+        file=sys.stderr,
+    )
+
+    if initial_prompt:
+        run_turn(conversation, initial_prompt, system, show_tools)
+
+    while True:
+        try:
+            line = input(">>> ")
+        except EOFError:
+            print()
+            break
+        except KeyboardInterrupt:
+            print()
+            break
+
+        text = line.strip()
+        if not text:
+            continue
+        if text.lower() in EXIT_COMMANDS:
+            break
+
+        run_turn(conversation, text, system, show_tools)
+
     return 0
 
 
@@ -195,6 +296,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Model id (defaults to llm's configured default model)",
     )
     parser.add_argument("-s", "--system", help="Optional system prompt")
+    parser.add_argument(
+        "--chat",
+        action="store_true",
+        help="Enter session-only interactive chat (optional prompt seeds the first turn)",
+    )
     parser.add_argument(
         "--td",
         "--tools-debug",
@@ -223,8 +329,16 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{name}: {doc}")
         return 0
 
+    if args.chat:
+        return chat(
+            initial_prompt=args.prompt,
+            model_id=args.model,
+            system=args.system,
+            show_tools=args.show_tools,
+        )
+
     if not args.prompt:
-        parser.error("prompt is required unless --list-tools is set")
+        parser.error("prompt is required unless --chat or --list-tools is set")
 
     return run(
         prompt=args.prompt,
